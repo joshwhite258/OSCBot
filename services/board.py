@@ -6,12 +6,12 @@
 #   plain dark board.
 
 import io
-import math
 import os
 import textwrap
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from services import bingo_db as db
 from services.xp import short
 
 CELL, GAP, PAD = 200, 10, 18
@@ -69,31 +69,13 @@ def _ink(c):   # black or white text, whichever reads better on c
     return (20, 20, 20) if (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) > 150 else (255, 255, 255)
 
 
-# Function: _grid
-# Purpose: The purpose of this function is to work out the grid size for a number of tiles.
-# Inputs: n
-# Outputs: The columns and rows
-def _grid(n):
-    cols = max(1, math.ceil(math.sqrt(n)))
-    return cols, max(1, math.ceil(n / cols))
-
-
-# Function: spot
-# Purpose: The purpose of this function is to turn a tile number into its spot on the board, like 48 to H3.
-# Inputs: pos, n (how many tiles are on the board)
-# Outputs: The spot
-def spot(pos: int, n: int) -> str:
-    row, col = divmod(pos - 1, _grid(n)[0])
-    return ("" if col < 26 else chr(64 + col // 26)) + chr(65 + col % 26) + str(row + 1)
-
-
 # Function: full_lines
 # Purpose: The purpose of this function is to find the rows and columns a team has finished. A row or column with an
 #   empty spot at the end of the board doesn't count.
 # Inputs: done (the numbers of their finished tiles), n (how many tiles are on the board)
 # Outputs: Set of names, like "row 2" and "column 5"
 def full_lines(done: set[int], n: int) -> set[str]:
-    cols, rows = _grid(n)
+    cols, rows = db.grid(n)
     if cols < 2 or rows < 2:
         return set()
     lines = {f"row {r + 1}": range(r * cols + 1, (r + 1) * cols + 1) for r in range(rows)}
@@ -162,10 +144,10 @@ def _save(img: Image.Image) -> io.BytesIO:
 
 # Function: _tile_text
 # Purpose: The purpose of this function is to write the number, points and name on a tile.
-# Inputs: d, x, y, t, f_small, f_tile, top
+# Inputs: d, x, y, t, n (how many tiles are on the board), f_small, f_tile, top
 # Outputs: None
-def _tile_text(d, x, y, t, f_small, f_tile, top=8):
-    d.text((x + 10, y + top), f"#{t['pos']}", font=f_small, fill=SUB)
+def _tile_text(d, x, y, t, n, f_small, f_tile, top=8):
+    d.text((x + 10, y + top), db.label(t, n), font=f_small, fill=SUB)
     d.text((x + CELL - 10, y + top), f"{t['points']} pt", font=f_small, fill=SUB, anchor="ra")
     ty = y + 38
     for line in textwrap.wrap(t["name"], width=17)[:4]:
@@ -180,7 +162,7 @@ def _tile_text(d, x, y, t, f_small, f_tile, top=8):
 # Inputs: title, subtitle, tiles, teams, lockout
 # Outputs: The image data
 def render_shared(title: str, subtitle: str, tiles: list, teams: list[dict], lockout: bool = False) -> io.BytesIO:
-    cols, rows = _grid(len(tiles))
+    cols, rows = db.grid(len(tiles))
     f_sub, f_tile, f_small, f_chip = _font(17), _font(17), _font(15), _font(14)
 
     # legend: one line per team
@@ -201,12 +183,12 @@ def render_shared(title: str, subtitle: str, tiles: list, teams: list[dict], loc
         r, c = divmod(i, cols)
         x = PAD + c * (CELL + GAP)
         y = head + r * (CELL + GAP)
-        finishers = [tm for tm in teams if tm["counts"].get(t["id"], 0) >= t["qty"]]
+        finishers = [tm for tm in teams if tm["counts"].get(t["id"], 0) >= t["qty"] and t["id"] not in tm.get("waiting", ())]
         first = next((tm for tm in teams if tm.get("first", {}).get(t["id"])), finishers[0] if finishers else None)
         locked = lockout and first is not None
         d.rounded_rectangle((x, y, x + CELL, y + CELL), radius=12, fill=_dim(first["color"], 0.3) if locked else CELL_BG,
                             outline=first["color"] if first else LINE, width=5 if first else 1)
-        _tile_text(d, x, y, t, f_small, f_tile)
+        _tile_text(d, x, y, t, len(tiles), f_small, f_tile)
 
         # chips row (fixed team order so each team's chip never moves, even when standings change)
         chips = sorted(teams, key=lambda tm: tm.get("order", 0))
@@ -220,6 +202,9 @@ def render_shared(title: str, subtitle: str, tiles: list, teams: list[dict], loc
             if locked and tm is not first:
                 d.rounded_rectangle(box, radius=6, fill=(34, 36, 42), outline=(60, 63, 72), width=1)
                 label, ink = "—", (110, 114, 124)
+            elif t["id"] in tm.get("waiting", ()):   # has everything, an admin just hasn't approved it
+                d.rounded_rectangle(box, radius=6, fill=_dim(tm["color"], 0.6), outline=tm["color"], width=2)
+                label, ink = ("?" if cw < 60 else "WAITING"), TEXT
             elif got >= t["qty"]:
                 d.rounded_rectangle(box, radius=6, fill=tm["color"])
                 label, ink = ("✓" if cw < 46 else "DONE"), _ink(tm["color"])
@@ -241,10 +226,11 @@ def render_shared(title: str, subtitle: str, tiles: list, teams: list[dict], loc
 
 # Function: render
 # Purpose: The purpose of this function is to draw one team's board, with their finished tiles filled in.
-# Inputs: title, subtitle, tiles, counts, color
+# Inputs: title, subtitle, tiles, counts, color, waiting (tiles that still need approval)
 # Outputs: The image data
-def render(title: str, subtitle: str, tiles: list, counts: dict[int, int], color=(46, 125, 72)) -> io.BytesIO:
-    cols, rows = _grid(len(tiles))
+def render(title: str, subtitle: str, tiles: list, counts: dict[int, int], color=(46, 125, 72),
+           waiting: set[int] = frozenset()) -> io.BytesIO:
+    cols, rows = db.grid(len(tiles))
     head = 92
     w = PAD * 2 + cols * CELL + (cols - 1) * GAP
     h = head + rows * CELL + (rows - 1) * GAP + PAD
@@ -255,13 +241,13 @@ def render(title: str, subtitle: str, tiles: list, counts: dict[int, int], color
         x = PAD + c * (CELL + GAP)
         y = head + r * (CELL + GAP)
         got, need = counts.get(t["id"], 0), t["qty"]
-        if got >= need:
+        if got >= need and t["id"] not in waiting:
             d.rounded_rectangle((x, y, x + CELL, y + CELL), radius=12, fill=_dim(color, 0.75), outline=color, width=4)
         elif got > 0:
             d.rounded_rectangle((x, y, x + CELL, y + CELL), radius=12, fill=CELL_BG, outline=color, width=3)
         else:
             d.rounded_rectangle((x, y, x + CELL, y + CELL), radius=12, fill=CELL_BG)
-        _tile_text(d, x, y, t, f_small, f_tile)
-        status = "DONE" if got >= need else f"{short(min(got, need))}/{short(need)}"
+        _tile_text(d, x, y, t, len(tiles), f_small, f_tile)
+        status = "WAITING" if t["id"] in waiting else "DONE" if got >= need else f"{short(min(got, need))}/{short(need)}"
         d.text((x + CELL / 2, y + CELL - 14), status, font=f_tile, fill=TEXT, anchor="mb")
     return _save(img)

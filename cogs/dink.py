@@ -56,8 +56,8 @@ def dink_settings(token: str) -> dict:
            "minLootValue": 0, "lootImageMinValue": 100_000, "petEnabled": True, "petSendImage": True,
            "killCountEnabled": True, "killCountInterval": 1, "killCountSendImage": False,
            "deathEnabled": True, "deathSendImage": False}
-    if ev and ev["status"] == "active":
-        items = sorted({p for t in db.tiles(ev["id"]) if t["type"] == "drop" for p in db.patterns(t) if p != "any pet"})
+    if ev and ev["status"] in ("setup", "active"):   # Dink only checks every few hours, so send it before the start
+        items = sorted({p for t in db.all_tiles(ev["id"]) if t["type"] == "drop" for p in db.patterns(t) if p != "any pet"})
         out["lootItemAllowlist"] = "\n".join(items)
     return out
 
@@ -192,7 +192,7 @@ class Dink(commands.Cog):
         left = db.open_tiles(ev["id"], team["id"], [t["id"] for t in fits])
         if not left:
             return f"{name}: nothing left to use it on"
-        return f"#{left[0]['pos']} {left[0]['name']}" if len(left) == 1 else f"{name}: fits {len(left)} tiles, pick one below"
+        return f"{db.label(left[0])} {left[0]['name']}" if len(left) == 1 else f"{name}: fits {len(left)} tiles, pick one below"
 
     # Function: process
     # Purpose: The purpose of this function is to match a drop, pet or kill to bingo tiles, post it, and count
@@ -219,7 +219,7 @@ class Dink(commands.Cog):
         ev = db.current_event()
         live = ev and ev["status"] == "active"
         team = db.team_for(ev["id"], uid) if (live and uid) else None
-        tiles = db.tiles(ev["id"]) if team else []
+        tiles = db.all_tiles(ev["id"]) if team else []
 
         # what this notification gives us: [(item_name, qty, value_each)]
         got: list[tuple[str, int, int]] = []
@@ -261,7 +261,7 @@ class Dink(commands.Cog):
                 hits.append((name, right))
 
         # Post the drop (with Dink's screenshot) if it's for bingo or worth enough
-        proof_url = None
+        proof_url = link = None
         # bingo drops → the team's drops channel (or the event's); other big drops → the clan-wide DROPS_CHANNEL_ID
         ch = bingo.drops_channel(ev, team) if hits else self.bot.get_channel(DROPS_CHANNEL_ID)
         if ch and (hits or (uid and total >= MIN_VALUE)):
@@ -287,6 +287,7 @@ class Dink(commands.Cog):
                     break
                 except discord.HTTPException as err:   # the drop still counts below
                     log.warning("Couldn't post a drop from %s: %s", rsn, err)
+            link = msg.jump_url if msg else None
             if msg and msg.embeds and msg.embeds[0].image:
                 proof_url = msg.embeds[0].image.url
             line = banter.drop_line(uid, rsn, [n for n, _, _ in got], source, total, gp(total))
@@ -294,7 +295,7 @@ class Dink(commands.Cog):
                 await bingo._post(ch, line, allowed_mentions=discord.AllowedMentions.none())
 
         for name, fits in hits:
-            await bingo.use_drop(ev, team, uid, rsn, name, [t["id"] for t in fits], proof_url)
+            await bingo.use_drop(ev, team, uid, rsn, name, [t["id"] for t in fits], proof_url, link)
 
         if not uid:
             log.info("Dink drop from unlinked RSN %s (%s)", rsn, source)

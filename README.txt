@@ -65,8 +65,10 @@ Running it:
 /bingo adjust       Adds progress to a team by hand
 /bingo log          Shows the last 20 things that counted, with an ID for each one
 /bingo undo         Takes one of those back, using the ID from the log
-/bingo end          Ends it and posts the final board. Any screenshots nobody reviewed get
-                    thrown out, so nothing carries over to the next one
+/waiting            Lists everything that still needs approval, with links to it
+/bingo end          Stops drops from counting. People get an hour to send in late proof while
+                    you finish approving. Run it again to post the winner. Anything nobody
+                    reviewed gets thrown out, so nothing carries over to the next one
 
 After it's over:
 
@@ -74,7 +76,12 @@ After it's over:
 /bingo teardown     Deletes the channels and roles for good. You have to type DELETE so
                     nobody does it by accident
 
-There are 5 kinds of tiles:
+Drops don't score until an admin approves them. When a team has everything for a tile, the bot
+posts it in their loot channel with the proof and Approve and Deny buttons. The board says WAITING
+until then. If you deny it, the bad drop comes off and the player gets told. Stuff from /bingo submit
+only gets approved once. Turn approval off in /bingo create if you don't want any of this.
+
+There are 6 kinds of tiles:
 
 drop     An item or a pet. Dink picks it up by itself. You can use * for a wildcard, so
          "ahrim's *" counts any Ahrim's piece, and "any pet" counts any pet
@@ -83,7 +90,12 @@ xp       XP the whole team gains together, like 5m Fishing. Put the skill name f
          matches, or "overall" for every skill. It counts XP from mobile too
 set      One of each item, like all 5 Pyromancer pieces. People send each one in with /bingo submit,
          pick which item it is, and an admin approves it. The tile is done when they have them all
+bonus    A drop that's worth points but isn't on the board, like pets and jars. Each team can get
+         it once. Put what it's called under code, like P01
 manual   Anything else. People use /bingo submit and an admin approves it
+
+Load the tiles at least a few hours before the start. Dink only checks for new settings when you log
+in and every 3 hours, and that's how it knows to take a screenshot of cheap items.
 
 In the spreadsheet, put a | between items if more than one thing counts for a tile. If a drop has
 to come from a certain boss, put the boss under source. Leave it blank if it can be from anywhere.
@@ -94,6 +106,27 @@ itself. Anything nobody picked goes on the tile worth the most when the bingo en
 
 For XP tiles, have everybody log out and back in right before you start, and log out before
 you end it. The hiscores only change when you log out, and that's where the bot gets the XP.
+
+
+THE GOOGLE SHEET (ADMINS)
+-------------------------
+
+If your bingo has a Google Sheet with checkboxes, the bot can check them for you. It only goes one
+way, so checking a box by hand doesn't change anything on the bot.
+
+/sheet link         Checks the sheet against the board and starts updating it
+/sheet status       Updates it right now and tells you if anything's wrong
+/sheet unlink       Stops
+
+Each team needs a tab called "Team 1 Tiles" or "<team name> Tiles", with the tile (like H3) in
+column A, how many it needs in E, the boxes in F to M and the admin box in N.
+
+You only have to set this part up once:
+
+1. Make a project at console.cloud.google.com and turn on the Google Sheets API
+2. Make a service account in it, then make a JSON key for it
+3. Put the key on the server at data/google_key.json. Don't put it on GitHub
+4. Share the sheet with the service account's email as an editor
 
 
 RANKS

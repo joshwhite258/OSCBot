@@ -6,16 +6,20 @@
 # Notes: Tile types are drop (items and pets), kc (boss kills), xp (XP the whole team gains), set (one of each item,
 #   approved one at a time) and manual (approved submissions). qty is how many a team needs, points is what the tile is
 #   worth, source is which bosses a drop has to come from (empty means any). The current event is the newest one that
-#   hasn't ended.
+#   hasn't ended. An event goes setup, active, checking (over, but admins are still approving) and ended. Bonus tiles
+#   (pets and jars) are worth points but aren't on the board.
 
 import fnmatch
 import json
+import math
 import os
 import secrets
 import sqlite3
 import time
 from datetime import datetime, timezone
 
+LIVE = ("active", "checking")   # when things can still be approved
+BONUS_POS = 10000               # bonus tiles are numbered from here so they never mix with the board
 DB_PATH = os.getenv("OSC_DB_PATH") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "oscbot.db")
 
@@ -46,6 +50,11 @@ CREATE TABLE IF NOT EXISTS picks (
     id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, team_id INTEGER NOT NULL, discord_id INTEGER NOT NULL,
     rsn TEXT, item TEXT NOT NULL, tile_ids TEXT NOT NULL, proof_url TEXT, channel_id INTEGER, message_id INTEGER,
     status TEXT NOT NULL DEFAULT 'waiting', at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, team_id INTEGER NOT NULL, tile_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting', link TEXT, reviewed_by INTEGER, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sheet_boxes (event_id INTEGER NOT NULL, team_id INTEGER NOT NULL, tile_id INTEGER NOT NULL,
+    boxes TEXT NOT NULL, PRIMARY KEY (event_id, team_id, tile_id));
 CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS dink_links (
     discord_id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, used INTEGER NOT NULL DEFAULT 0);
@@ -90,6 +99,13 @@ MIGRATIONS = [   # columns added after the first version; ALTER fails harmlessly
     "ALTER TABLE events ADD COLUMN line_points INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE tiles ADD COLUMN source TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE submissions ADD COLUMN part TEXT",
+    "ALTER TABLE submissions ADD COLUMN link TEXT",
+    "ALTER TABLE tiles ADD COLUMN bonus INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tiles ADD COLUMN code TEXT",
+    "ALTER TABLE events ADD COLUMN approval INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE events ADD COLUMN sheet_id TEXT",
+    "ALTER TABLE progress ADD COLUMN link TEXT",
+    "ALTER TABLE picks ADD COLUMN link TEXT",
 ]
 
 
@@ -353,25 +369,61 @@ def team_for(event_id: int, discord_id: int) -> sqlite3.Row | None:
 
 # ---------------------------------------------------------------- tiles
 # Function: tiles
-# Purpose: The purpose of this function is to get all the tiles in a bingo, in order.
+# Purpose: The purpose of this function is to get all the tiles on the board, in order.
 # Inputs: event_id
 # Outputs: List of tiles
 def tiles(event_id: int) -> list[sqlite3.Row]:
+    return [t for t in all_tiles(event_id) if not t["bonus"]]
+
+
+# Function: all_tiles
+# Purpose: The purpose of this function is to get the tiles on the board and the bonus ones after them.
+# Inputs: event_id
+# Outputs: List of tiles
+def all_tiles(event_id: int) -> list[sqlite3.Row]:
     with conn() as c:
         return c.execute("SELECT * FROM tiles WHERE event_id=? ORDER BY pos", (event_id,)).fetchall()
 
 
+# Function: grid
+# Purpose: The purpose of this function is to work out the grid size for a number of tiles.
+# Inputs: n
+# Outputs: The columns and rows
+def grid(n: int) -> tuple[int, int]:
+    cols = max(1, math.ceil(math.sqrt(n)))
+    return cols, max(1, math.ceil(n / cols))
+
+
+# Function: label
+# Purpose: The purpose of this function is to get what a tile is called, like H3 on the board or Bonus P01. A bonus
+#   says so because P10 could be a pet or a spot on the board.
+# Inputs: t (anything with a pos, code and event_id), n (how many tiles are on the board, looked up if it's not given)
+# Outputs: The name
+def label(t, n: int | None = None) -> str:
+    if t["code"]:
+        return f"Bonus {t['code']}"
+    if n is None:
+        with conn() as c:
+            n = c.execute("SELECT COUNT(*) FROM tiles WHERE event_id=? AND bonus=0", (t["event_id"],)).fetchone()[0]
+    row, col = divmod(t["pos"] - 1, grid(n)[0])
+    return ("" if col < 26 else chr(64 + col // 26)) + chr(65 + col % 26) + str(row + 1)
+
+
 # Function: add_tile
 # Purpose: The purpose of this function is to add a tile to the end of the board.
-# Inputs: event_id, name, type_, match, qty, points, source (bosses a drop has to come from, empty for any)
+# Inputs: event_id, name, type_, match, qty, points, source (bosses a drop has to come from, empty for any),
+#   bonus (True keeps it off the board), code (what a bonus is called, like P01)
 # Outputs: The new tile's position
 def add_tile(event_id: int, name: str, type_: str, match: list[str], qty: int, points: int,
-             source: list[str] | None = None) -> int:
+             source: list[str] | None = None, bonus: bool = False, code: str = "") -> int:
     with conn() as c:
-        pos = (c.execute("SELECT COALESCE(MAX(pos),0) FROM tiles WHERE event_id=?", (event_id,)).fetchone()[0]) + 1
-        c.execute("INSERT INTO tiles(event_id,pos,name,type,match,qty,points,source) VALUES (?,?,?,?,?,?,?,?)",
+        pos = c.execute("SELECT COALESCE(MAX(pos),?) FROM tiles WHERE event_id=? AND bonus=?",
+                        (BONUS_POS if bonus else 0, event_id, int(bonus))).fetchone()[0] + 1
+        code = (code.strip().upper() or f"BONUS{pos - BONUS_POS}") if bonus else None
+        c.execute("INSERT INTO tiles(event_id,pos,name,type,match,qty,points,source,bonus,code) VALUES (?,?,?,?,?,?,?,?,?,?)",
                   (event_id, pos, name.strip(), type_, json.dumps([m.strip().lower() for m in match if m.strip()]),
-                   max(1, qty), points, json.dumps([s.strip().lower() for s in source or [] if s.strip()])))
+                   max(1, qty), points, json.dumps([s.strip().lower() for s in source or [] if s.strip()]),
+                   int(bonus), code))
         return pos
 
 
@@ -382,8 +434,8 @@ def add_tile(event_id: int, name: str, type_: str, match: list[str], qty: int, p
 def remove_tile(event_id: int, pos: int) -> bool:
     with conn() as c:
         ok = c.execute("DELETE FROM tiles WHERE event_id=? AND pos=?", (event_id, pos)).rowcount > 0
-        if ok:   # close the gap so positions stay 1..n
-            c.execute("UPDATE tiles SET pos=pos-1 WHERE event_id=? AND pos>?", (event_id, pos))
+        if ok and pos <= BONUS_POS:   # close the gap so positions stay 1..n
+            c.execute("UPDATE tiles SET pos=pos-1 WHERE event_id=? AND bonus=0 AND pos>?", (event_id, pos))
         return ok
 
 
@@ -450,17 +502,18 @@ def from_source(tile, source: str) -> bool:
 # ---------------------------------------------------------------- progress
 # Function: add_progress
 # Purpose: The purpose of this function is to save one progress entry.
-# Inputs: event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url
+# Inputs: event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url, link (the message with the proof)
 # Outputs: The entry ID
-def add_progress(event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url=None) -> int:
+def add_progress(event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url=None, link=None) -> int:
     with conn() as c:
-        return c.execute("""INSERT INTO progress(event_id,team_id,tile_id,discord_id,rsn,item,qty,via,proof_url,at)
-                            VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                         (event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url, now())).lastrowid
+        return c.execute("""INSERT INTO progress(event_id,team_id,tile_id,discord_id,rsn,item,qty,via,proof_url,link,at)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                         (event_id, team_id, tile_id, discord_id, rsn, item, qty, via, proof_url, link, now())).lastrowid
 
 
 # Function: undo_progress
-# Purpose: The purpose of this function is to mark a progress entry as undone so it stops counting.
+# Purpose: The purpose of this function is to mark a progress entry as undone so it stops counting. If that leaves the
+#   tile unfinished, its approval goes away too.
 # Inputs: entry_id
 # Outputs: The entry, or None if it's not there
 def undo_progress(entry_id: int) -> sqlite3.Row | None:
@@ -468,6 +521,10 @@ def undo_progress(entry_id: int) -> sqlite3.Row | None:
         row = c.execute("SELECT * FROM progress WHERE id=? AND undone=0", (entry_id,)).fetchone()
         if row:
             c.execute("UPDATE progress SET undone=1 WHERE id=?", (entry_id,))
+            c.execute("""UPDATE reviews SET status='void' WHERE team_id=? AND tile_id=? AND status IN ('waiting','approved')
+                         AND (SELECT COALESCE(SUM(qty),0) FROM progress WHERE team_id=? AND tile_id=? AND undone=0)
+                             < (SELECT qty FROM tiles WHERE id=?)""",
+                      (row["team_id"], row["tile_id"], row["team_id"], row["tile_id"], row["tile_id"]))
         return row
 
 
@@ -477,7 +534,7 @@ def undo_progress(entry_id: int) -> sqlite3.Row | None:
 # Outputs: List of entries, newest first
 def recent_progress(event_id: int, limit: int = 15) -> list[sqlite3.Row]:
     with conn() as c:
-        return c.execute("""SELECT p.*, t.name AS team, ti.name AS tile, ti.pos AS pos FROM progress p
+        return c.execute("""SELECT p.*, t.name AS team, ti.name AS tile, ti.pos AS pos, ti.code AS code FROM progress p
                             JOIN teams t ON t.id=p.team_id JOIN tiles ti ON ti.id=p.tile_id
                             WHERE p.event_id=? AND p.undone=0 ORDER BY p.id DESC LIMIT ?""", (event_id, limit)).fetchall()
 
@@ -491,6 +548,25 @@ def team_counts(event_id: int, team_id: int) -> dict[int, int]:
         rows = c.execute("""SELECT tile_id, SUM(qty) AS n FROM progress
                             WHERE event_id=? AND team_id=? AND undone=0 GROUP BY tile_id""", (event_id, team_id))
         return {r["tile_id"]: r["n"] for r in rows}
+
+
+# Function: finished
+# Purpose: The purpose of this function is to split the tiles a team has everything for into the ones that count and the
+#   ones an admin still has to approve. Things admins already looked at, boss kills and XP don't need it.
+# Inputs: ev, team_id
+# Outputs: Set of tile IDs that are done, and set of tile IDs waiting for approval
+def finished(ev, team_id: int) -> tuple[set[int], set[int]]:
+    counts = team_counts(ev["id"], team_id)
+    full = {t["id"]: t for t in all_tiles(ev["id"]) if counts.get(t["id"], 0) >= t["qty"]}
+    if not ev["approval"]:
+        return set(full), set()
+    with conn() as c:
+        auto = {r[0] for r in c.execute("SELECT DISTINCT tile_id FROM progress WHERE event_id=? AND team_id=? AND undone=0 "
+                                        "AND via='dink'", (ev["id"], team_id))}
+        ok = {r[0] for r in c.execute("SELECT tile_id FROM reviews WHERE event_id=? AND team_id=? AND status='approved'",
+                                      (ev["id"], team_id))}
+    waiting = {i for i, t in full.items() if t["type"] == "drop" and i in auto and i not in ok}
+    return set(full) - waiting, waiting
 
 
 # Function: first_finishers
@@ -520,7 +596,7 @@ def first_finishers(event_id: int) -> dict[int, int]:
 def open_tiles(event_id: int, team_id: int, tile_ids: list[int]) -> list[sqlite3.Row]:
     counts, ev = team_counts(event_id, team_id), get_event(event_id)
     taken = first_finishers(event_id) if ev and ev["lockout"] else {}
-    return [t for t in tiles(event_id) if t["id"] in tile_ids and counts.get(t["id"], 0) < t["qty"]
+    return [t for t in all_tiles(event_id) if t["id"] in tile_ids and counts.get(t["id"], 0) < t["qty"]
             and taken.get(t["id"], team_id) == team_id]
 
 
@@ -537,7 +613,8 @@ def parts_left(event_id: int, team_id: int, tile) -> list[str]:
 
 
 # Function: completions
-# Purpose: The purpose of this function is to list every tile finish in the order it happened.
+# Purpose: The purpose of this function is to list every tile finish in the order it happened. Ones that still need
+#   approval are left out.
 # Inputs: event_id
 # Outputs: List of (team ID, tile ID), oldest first
 def completions(event_id: int) -> list[tuple[int, int]]:
@@ -553,7 +630,8 @@ def completions(event_id: int) -> list[tuple[int, int]]:
         run[k] = before + r["qty"]
         if before < need <= run[k]:
             out.append(k)
-    return out
+    done = {t["id"]: finished(get_event(event_id), t["id"])[0] for t in teams(event_id)}
+    return [(team, tile) for team, tile in out if tile in done.get(team, ())]
 
 
 # Function: tile_people
@@ -575,7 +653,8 @@ def tile_people(event_id: int, team_id: int, tile_id: int) -> list[tuple[int, in
 # Outputs: Dictionary of Discord user ID to points
 def contributions(event_id: int, team_id: int) -> dict[int, float]:
     counts, out = team_counts(event_id, team_id), {}
-    done = {t["id"]: t["points"] / counts[t["id"]] for t in tiles(event_id) if counts.get(t["id"], 0) >= t["qty"]}
+    ok = finished(get_event(event_id), team_id)[0]
+    done = {t["id"]: t["points"] / counts[t["id"]] for t in all_tiles(event_id) if t["id"] in ok}
     with conn() as c:
         rows = c.execute("""SELECT discord_id, tile_id, SUM(qty) AS n FROM progress WHERE event_id=? AND team_id=?
                             AND undone=0 AND discord_id IS NOT NULL AND via!='admin' GROUP BY discord_id, tile_id""",
@@ -637,16 +716,77 @@ def same_picture(event_id: int, picture: str) -> bool:
                          (event_id, picture)).fetchone() is not None
 
 
+# ---------------------------------------------------------------- approvals (finished tiles from Dink)
+# Function: add_review
+# Purpose: The purpose of this function is to save a finished tile that an admin has to approve.
+# Inputs: event_id, team_id, tile_id
+# Outputs: The review ID
+def add_review(event_id: int, team_id: int, tile_id: int) -> int:
+    with conn() as c:
+        return c.execute("INSERT INTO reviews(event_id,team_id,tile_id,at) VALUES (?,?,?,?)",
+                         (event_id, team_id, tile_id, now())).lastrowid
+
+
+# Function: get_review
+# Purpose: The purpose of this function is to get a review by its ID.
+# Inputs: review_id
+# Outputs: The review, or None
+def get_review(review_id: int) -> sqlite3.Row | None:
+    with conn() as c:
+        return c.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+
+
+# Function: approve
+# Purpose: The purpose of this function is to approve a finished tile.
+# Inputs: review_id, reviewer
+# Outputs: True if it worked, False if somebody already did it or the tile changed
+def approve(review_id: int, reviewer: int) -> bool:
+    with conn() as c:
+        return c.execute("UPDATE reviews SET status='approved', reviewed_by=? WHERE id=? AND status='waiting'",
+                         (reviewer, review_id)).rowcount > 0
+
+
+# Function: set_link
+# Purpose: The purpose of this function is to remember which message is asking about something, so admins can jump to it.
+# Inputs: table (reviews, submissions or picks), row_id, link
+# Outputs: None
+def set_link(table: str, row_id: int, link: str):
+    assert table in ("reviews", "submissions", "picks")
+    with conn() as c:
+        c.execute(f"UPDATE {table} SET link=? WHERE id=?", (link, row_id))
+
+
+# Function: waiting_reviews
+# Purpose: The purpose of this function is to get everything admins still have to look at, oldest first.
+# Inputs: event_id
+# Outputs: List of finished tiles and submissions
+def waiting_reviews(event_id: int) -> list[sqlite3.Row]:
+    with conn() as c:
+        return c.execute("""SELECT team_id, tile_id, link, at FROM reviews WHERE event_id=? AND status='waiting' UNION ALL
+                            SELECT team_id, tile_id, link, at FROM submissions WHERE event_id=? AND status='pending'
+                            ORDER BY at""", (event_id, event_id)).fetchall()
+
+
+# Function: entries
+# Purpose: The purpose of this function is to get everything that counted for a team on one tile.
+# Inputs: team_id, tile_id
+# Outputs: List of progress entries, oldest first
+def entries(team_id: int, tile_id: int) -> list[sqlite3.Row]:
+    with conn() as c:
+        return c.execute("SELECT * FROM progress WHERE team_id=? AND tile_id=? AND undone=0 ORDER BY id",
+                         (team_id, tile_id)).fetchall()
+
+
 # ---------------------------------------------------------------- picks (one drop that fits more than one tile)
 # Function: add_pick
 # Purpose: The purpose of this function is to save a drop that's waiting for the player to choose a tile.
-# Inputs: event_id, team_id, discord_id, rsn, item, tile_ids, proof_url
+# Inputs: event_id, team_id, discord_id, rsn, item, tile_ids, proof_url, link
 # Outputs: The pick ID
-def add_pick(event_id, team_id, discord_id, rsn, item, tile_ids, proof_url=None) -> int:
+def add_pick(event_id, team_id, discord_id, rsn, item, tile_ids, proof_url=None, link=None) -> int:
     with conn() as c:
-        return c.execute("""INSERT INTO picks(event_id,team_id,discord_id,rsn,item,tile_ids,proof_url,at)
-                            VALUES (?,?,?,?,?,?,?,?)""",
-                         (event_id, team_id, discord_id, rsn, item, json.dumps(tile_ids), proof_url, now())).lastrowid
+        return c.execute("""INSERT INTO picks(event_id,team_id,discord_id,rsn,item,tile_ids,proof_url,link,at)
+                            VALUES (?,?,?,?,?,?,?,?,?)""",
+                         (event_id, team_id, discord_id, rsn, item, json.dumps(tile_ids), proof_url, link, now())).lastrowid
 
 
 # Function: get_pick
