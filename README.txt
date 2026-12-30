@@ -195,6 +195,21 @@ assets/logo.png       Your clan logo. It goes in the top right corner
 .jpg works too. If they're not there you just get a plain dark board.
 
 
+THE WEBSITE
+-----------
+
+The bot can run a website that shows the live board, team pages, a leaderboard and past bingos.
+It plays an animation when a team takes a tile, and clicking a tile shows what counts, where to
+get it and who has it. Nobody can change anything from it.
+
+To turn it on, put SITE_PORT=8090 in .env and restart the bot. Then open http://<server>:8090. For
+people outside your house, point a Cloudflare Tunnel at that port. Don't open it on your router.
+
+The bot saves its own copy of every bingo screenshot in data/shots. They're not on the website
+unless you put SITE_SHOTS=on in .env. A screenshot can have somebody's private chat in it, so ask
+the clan first.
+
+
 RUNNING IT YOURSELF
 -------------------
 

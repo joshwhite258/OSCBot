@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<!--
+  OSC Bingo Site
+  Josh White
+  Last Edited: 12/30/2026
+  Purpose: The page for the clan bingo website. site.js fills it in with the bot's live data.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OSC Bingo</title>
+<link rel="icon" href="assets/logo.webp">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Alegreya+Sans:wght@400;500;700;800&family=Almendra:wght@700&display=swap">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<button id="intro" aria-label="Old School Cool. Skip the intro" hidden></button>
+<header>
+  <video id="castle" muted loop playsinline poster="assets/header.jpg" aria-hidden="true"><source src="assets/header.mp4" type="video/mp4"></video>
+  <img class="torch" style="--x:30%" src="assets/torch.webp" alt=""><img class="torch" style="--x:96%" src="assets/torch.webp" alt="">
+  <a class="logo" href="#board"><img src="assets/logo.webp" alt="OSC, Old School Cool, home"></a>
+</header>
+<nav aria-label="Pages"><div class="w" id="nav"></div></nav>
+<main class="w" id="main"><p>Loading the board...</p></main>
+<dialog id="tile" aria-labelledby="tile-name"></dialog>
+<footer><div class="w">OSC is a fan-run clan. Not affiliated with Jagex.</div></footer>
+<script src="site.js"></script>
+</body>
+</html>

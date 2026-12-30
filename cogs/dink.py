@@ -19,7 +19,7 @@ from discord.ext import commands
 
 from services import banter
 from services import bingo_db as db
-from services import xp
+from services import shots, xp
 
 log = logging.getLogger("oscbot.dink")
 SECRET = os.getenv("DINK_SECRET", "").strip()
@@ -288,6 +288,8 @@ class Dink(commands.Cog):
                 except discord.HTTPException as err:   # the drop still counts below
                     log.warning("Couldn't post a drop from %s: %s", rsn, err)
             link = msg.jump_url if msg else None
+            if hits:   # the website and the history need their own copy
+                await asyncio.to_thread(shots.save, link, image)
             if msg and msg.embeds and msg.embeds[0].image:
                 proof_url = msg.embeds[0].image.url
             line = banter.drop_line(uid, rsn, [n for n, _, _ in got], source, total, gp(total))

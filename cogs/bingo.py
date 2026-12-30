@@ -21,6 +21,7 @@ from discord.ext import commands
 
 from services import bingo_db as db
 from services import banter
+from services import shots
 from services import board
 from services import xp
 from services import bingo_channels as chans
@@ -1481,6 +1482,7 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         admins = f"<@&{ADMINS_ROLE_ID}>" if ADMINS_ROLE_ID else ""
         msg = await ch.send(content=admins or None, embed=e, file=f, view=review_view(sid))
         db.set_link("submissions", sid, msg.jump_url)
+        await asyncio.to_thread(shots.save, msg.jump_url, data)
         if msg.embeds and msg.embeds[0].image and msg.embeds[0].image.url:
             with db.conn() as c:
                 c.execute("UPDATE submissions SET proof_url=? WHERE id=?", (msg.embeds[0].image.url, sid))
@@ -1600,6 +1602,7 @@ class RSN(commands.GroupCog, group_name="rsn", group_description="Link your Rune
 # Outputs: None
 async def setup(bot: commands.Bot):
     db.init()
+    shots.init()
     bot.add_dynamic_items(ReviewButton, TileButton, PickButton)
     await bot.add_cog(Bingo(bot))
     await bot.add_cog(RSN(bot))
