@@ -28,6 +28,8 @@ HOW TO USE IT IF YOU'RE PLAYING
 /rsn show        Shows what names are linked to you or somebody else
 /bingo board     Shows your team's board (or another team's if you pick one)
 /bingo standings Shows who's winning
+/whatcanido      Shows what your team is closest to finishing and which bosses are worth doing.
+                 Pick a boss to see everything you still need from it
 /bingo tiles     Lists every tile and how it gets tracked
 /bingo xp        Shows your team's XP tiles and who gained what
 /bingo submit    For stuff Dink can't see, like a drop on mobile or going dry. Attach a

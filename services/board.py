@@ -69,18 +69,26 @@ def _ink(c):   # black or white text, whichever reads better on c
     return (20, 20, 20) if (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) > 150 else (255, 255, 255)
 
 
+# Function: all_lines
+# Purpose: The purpose of this function is to list every row and column on the board.
+# Inputs: n (how many tiles are on the board)
+# Outputs: Dictionary of name, like "row 2", to the tile numbers in it
+def all_lines(n: int) -> dict[str, range]:
+    cols, rows = db.grid(n)
+    if cols < 2 or rows < 2:
+        return {}
+    lines = {f"row {r + 1}": range(r * cols + 1, (r + 1) * cols + 1) for r in range(rows)}
+    lines |= {f"column {chr(65 + c) if c < 26 else c + 1}": range(c + 1, rows * cols + 1, cols) for c in range(cols)}
+    return lines
+
+
 # Function: full_lines
 # Purpose: The purpose of this function is to find the rows and columns a team has finished. A row or column with an
 #   empty spot at the end of the board doesn't count.
 # Inputs: done (the numbers of their finished tiles), n (how many tiles are on the board)
-# Outputs: Set of names, like "row 2" and "column 5"
+# Outputs: Set of names, like "row 2" and "column E"
 def full_lines(done: set[int], n: int) -> set[str]:
-    cols, rows = db.grid(n)
-    if cols < 2 or rows < 2:
-        return set()
-    lines = {f"row {r + 1}": range(r * cols + 1, (r + 1) * cols + 1) for r in range(rows)}
-    lines |= {f"column {c + 1}": range(c + 1, rows * cols + 1, cols) for c in range(cols)}
-    return {name for name, spots in lines.items() if all(p in done for p in spots)}
+    return {name for name, spots in all_lines(n).items() if all(p in done for p in spots)}
 
 
 # Function: _asset
