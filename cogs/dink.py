@@ -1,6 +1,6 @@
 # Dink Receiver
 # Josh White
-# Last Edited: 12/27/2026
+# Last Edited: 12/30/2026
 # Purpose: Receives drops from the Dink RuneLite plugin and turns them into bingo progress and drop posts.
 # Notes: Everybody gets their own link from /rsn setup. Dink reads its settings from <address>/setup/<token>, and those
 #   settings point it at <address>/dink/<token>. The old shared link, /dink/<DINK_SECRET>, still works. Dink sends
@@ -184,6 +184,16 @@ class Dink(commands.Cog):
         return "|".join(str(x) for x in parts), 86400 if kc else 60
 
     # ------------------------------------------------------------------ logic
+    # Function: hit_line
+    # Purpose: The purpose of this function is to write out which tile a drop is for.
+    # Inputs: ev, team, name, fits (the tiles it fits)
+    # Outputs: One line of text
+    def hit_line(self, ev, team, name: str, fits: list) -> str:
+        left = db.open_tiles(ev["id"], team["id"], [t["id"] for t in fits])
+        if not left:
+            return f"{name}: nothing left to use it on"
+        return f"#{left[0]['pos']} {left[0]['name']}" if len(left) == 1 else f"{name}: fits {len(left)} tiles, pick one below"
+
     # Function: process
     # Purpose: The purpose of this function is to match a drop, pet or kill to bingo tiles, post it, and count
     #   it.
@@ -240,7 +250,15 @@ class Dink(commands.Cog):
         # Outputs: True or False
         def hit(t, name):   # "any pet" in a tile's match list counts every pet
             return t["type"] == "drop" and (db.matches(t, name) or (kind == "PET" and "any pet" in db.patterns(t)))
-        hits = [(t, name, q) for name, q, _ in got for t in tiles if hit(t, name)]
+        hits = []   # [(item name, tiles it fits)], one for each item no matter how big the stack is
+        for name, _, _ in got:
+            fits = [t for t in tiles if hit(t, name)]
+            right = [t for t in fits if kind == "PET" or db.from_source(t, source)]
+            if fits and not right:   # shows up in the log in case a boss is spelled different on the tile
+                log.info("%s got %s from %r, but the tile wants %s", rsn, name, source,
+                         " or ".join(sorted({s for t in fits for s in db.sources(t)})))
+            if right:
+                hits.append((name, right))
 
         # Post the drop (with Dink's screenshot) if it's for bingo or worth enough
         proof_url = None
@@ -255,7 +273,7 @@ class Dink(commands.Cog):
             if team:
                 e.add_field(name="Team", value=team["name"])
             if hits:
-                e.add_field(name="Bingo", value="\n".join(f"#{t['pos']} {t['name']}" for t, _, _ in hits)[:1024], inline=False)
+                e.add_field(name="Bingo", value="\n".join(self.hit_line(ev, team, n, ts) for n, ts in hits)[:1024], inline=False)
             msg = None
             for with_picture in ([True, False] if image else [False]):   # try again without it if Discord says no
                 kwargs = {}
@@ -275,8 +293,8 @@ class Dink(commands.Cog):
             if line:
                 await bingo._post(ch, line, allowed_mentions=discord.AllowedMentions.none())
 
-        for t, name, q in hits:
-            await bingo.record(ev, team["id"], t, uid, rsn, name, q, "dink", proof_url)
+        for name, fits in hits:
+            await bingo.use_drop(ev, team, uid, rsn, name, [t["id"] for t in fits], proof_url)
 
         if not uid:
             log.info("Dink drop from unlinked RSN %s (%s)", rsn, source)

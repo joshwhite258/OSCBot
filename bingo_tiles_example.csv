@@ -1,9 +1,10 @@
-name,type,match,qty,points
-Any Zulrah unique,drop,tanzanite fang|magic fang|serpentine visage|tanzanite mutagen|magma mutagen,1,3
-Dragon Warhammer,drop,dragon warhammer,1,5
-Any Barrows piece x3,drop,ahrim's *|dharok's *|guthan's *|karil's *|torag's *|verac's *,3,2
-50 Vorkath kills,kc,vorkath,50,3
-25 CoX completions,kc,chambers of xeric|chambers of xeric challenge mode,25,4
-Any pet,drop,any pet,1,10
-5M Slayer XP (team),xp,slayer,5m,3
-3 raids dry,manual,,1,2
+name,type,match,qty,points,source
+Any Zulrah unique,drop,tanzanite fang|magic fang|serpentine visage|tanzanite mutagen|magma mutagen,1,3,Zulrah
+Dragon Warhammer,drop,dragon warhammer,1,5,
+Any Barrows piece x3,drop,ahrim's *|dharok's *|guthan's *|karil's *|torag's *|verac's *,3,2,
+50 Vorkath kills,kc,vorkath,50,3,
+25 CoX completions,kc,chambers of xeric|chambers of xeric challenge mode,25,4,
+Any pet,drop,any pet,1,10,
+5M Slayer XP (team),xp,slayer,5m,3,
+3 raids dry,manual,,1,2,
+Wintertodt set,set,pyromancer hood|pyromancer garb|pyromancer robe|pyromancer boots|warm gloves,,3,

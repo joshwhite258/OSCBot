@@ -1,6 +1,6 @@
 # Bingo Commands
 # Josh White
-# Last Edited: 12/27/2026
+# Last Edited: 12/30/2026
 # Purpose: The /bingo and /rsn commands. Runs the whole bingo: teams, tiles, live board, submissions and
 #   approvals.
 # Notes: Drops from Dink come in through record() (see cogs/dink.py), so the boards fill in by themselves.
@@ -9,6 +9,7 @@ import asyncio
 import csv
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -29,6 +30,7 @@ GUILD = discord.Object(id=int(os.getenv("GUILD_ID", "0") or 0))
 TYPES = [app_commands.Choice(name="Drop (auto from Dink)", value="drop"),
          app_commands.Choice(name="Boss KC (auto from Dink)", value="kc"),
          app_commands.Choice(name="XP the whole team gains (auto)", value="xp"),
+         app_commands.Choice(name="Set (one of each item, admins approve each one)", value="set"),
          app_commands.Choice(name="Manual (dry streaks, anything else)", value="manual")]
 MOST = 1_000_000_000   # biggest number a tile can need
 GOLD, GREEN, BLUE, GREY = 0xF1C40F, 0x2ECC71, 0x3498DB, 0x95A5A6
@@ -67,7 +69,9 @@ def bad_tile(kind: str, parts: list[str]) -> str | None:
     if kind == "manual":
         return None
     if not parts:
-        return "Drop, KC and XP tiles need `match` (item, boss or skill names)."
+        return "Drop, KC, XP and set tiles need `match` (item, boss or skill names)."
+    if kind == "set" and (len(parts) < 2 or len({db.plain(p) for p in parts}) < len(parts)):
+        return "A set needs at least two different items in `match`."
     wrong = [p.strip() for p in parts if p.strip().lower() not in xp.SKILLS] if kind == "xp" else []
     return f"Not a skill: {', '.join(wrong)}. Use skill names, or `overall` for all of them." if wrong else None
 
@@ -79,8 +83,12 @@ def bad_tile(kind: str, parts: list[str]) -> str | None:
 def tile_line(t) -> str:
     if t["type"] == "xp":
         return f"**#{t['pos']} {t['name']}**: {t['qty']:,} {' + '.join(db.patterns(t))} XP as a team · {t['points']} pt"
+    if t["type"] == "set":
+        return f"**#{t['pos']} {t['name']}**: one of each ({', '.join(db.patterns(t))}) · {t['points']} pt"
     what = {"drop": "drop", "kc": "kills", "manual": "manual"}[t["type"]]
     match = ", ".join(db.patterns(t)) if t["type"] != "manual" else ""
+    if db.sources(t):
+        match += f" from {' or '.join(db.sources(t))}"
     return f"**#{t['pos']} {t['name']}**: {t['qty']}× {what}{f' ({match})' if match else ''} · {t['points']} pt"
 
 
@@ -118,6 +126,11 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"bingo:(
             db.expire_submissions(sub["event_id"])
             await interaction.response.edit_message(view=None)
             return await interaction.followup.send("That bingo is over, so this doesn't count.", ephemeral=True)
+        tile = db.tile_by_id(sub["tile_id"]) if sub else None
+        if (self.act == "ok" and sub and sub["status"] == "pending" and sub["part"]
+                and sub["part"] not in db.parts_left(ev["id"], sub["team_id"], tile)):
+            return await interaction.response.send_message(
+                f"They already have **{sub['part']}** for this one, so deny it.", ephemeral=True)
         if not sub or not db.review_submission(self.sid, "approved" if self.act == "ok" else "denied", interaction.user.id):
             return await interaction.response.send_message("Already reviewed.", ephemeral=True)
         embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
@@ -126,9 +139,8 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"bingo:(
             embed.set_footer(text=f"✅ Approved by {interaction.user.display_name}")
             await interaction.response.edit_message(embed=embed, view=None)
             cog: "Bingo" = interaction.client.get_cog("Bingo")
-            tile = db.tile_by_id(sub["tile_id"])
             await cog.record(ev, sub["team_id"], tile, sub["discord_id"], None,
-                             sub["note"] or tile["name"], sub["qty"], "manual", sub["proof_url"])
+                             sub["part"] or sub["note"] or tile["name"], sub["qty"], "manual", sub["proof_url"])
         else:
             embed.color = GREY
             embed.set_footer(text=f"❌ Denied by {interaction.user.display_name}")
@@ -146,6 +158,52 @@ def review_view(sid: int) -> discord.ui.View:
     return v
 
 
+# ------------------------------------------------------------------ picking a tile (survives restarts)
+class PickButton(discord.ui.DynamicItem[discord.ui.Button], template=r"bingo:pick:(?P<pid>\d+):(?P<tid>\d+)"):
+    # Function: __init__
+    # Purpose: The purpose of this function is to make a button that uses a drop on one tile.
+    # Inputs: pid, tid, label
+    # Outputs: None
+    def __init__(self, pid: int, tid: int, label: str = "Pick"):
+        super().__init__(discord.ui.Button(label=label[:80], style=discord.ButtonStyle.primary,
+                                           custom_id=f"bingo:pick:{pid}:{tid}"))
+        self.pid, self.tid = pid, tid
+
+    # Function: from_custom_id
+    # Purpose: The purpose of this function is to rebuild a button from its ID so it still works after a
+    #   restart.
+    # Inputs: interaction, item, match
+    # Outputs: The button
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]), int(match["tid"]))
+
+    # Function: callback
+    # Purpose: The purpose of this function is to use the drop on the tile when the player clicks it. Admins can click
+    #   for them.
+    # Inputs: interaction
+    # Outputs: None
+    async def callback(self, interaction: discord.Interaction):
+        p = db.get_pick(self.pid)
+        if not p or (interaction.user.id != p["discord_id"] and not is_admin(interaction.user)):
+            return await interaction.response.send_message("This isn't your drop.", ephemeral=True)
+        await interaction.response.defer()
+        problem = await interaction.client.get_cog("Bingo").pick(self.pid, self.tid)
+        if problem:
+            await interaction.followup.send(problem, ephemeral=True)
+
+
+# Function: pick_view
+# Purpose: The purpose of this function is to put a button for each tile together for a drop.
+# Inputs: pid, tiles, n (how many tiles are on the board)
+# Outputs: The buttons to attach to a message
+def pick_view(pid: int, tiles: list, n: int) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    for t in tiles[:25]:   # Discord only allows 25 buttons
+        v.add_item(PickButton(pid, t["id"], f"{board.spot(t['pos'], n)} · {t['name']} ({t['points']} pt)"))
+    return v
+
+
 # ------------------------------------------------------------------ cog
 @app_commands.guilds(GUILD)
 class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo"):
@@ -157,6 +215,8 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.lock = asyncio.Lock()
+        self.picking = asyncio.Lock()   # keeps two drops from being put on the same tile at once
+        self.jobs: set[asyncio.Task] = set()
         self._pending: asyncio.Task | None = None
 
     # Function: refresh_soon
@@ -218,6 +278,8 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         if not ev or ev["status"] != "active":
             return False
         async with self.lock:
+            if tile["type"] == "set" and item not in db.parts_left(ev["id"], team_id, tile):
+                return False
             if ev["lockout"]:
                 owner = db.first_finishers(ev["id"]).get(tile["id"])
                 if owner and owner != team_id:
@@ -258,7 +320,101 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
                 await self.refresh(ev, repost=True, note=note, thumb=proof_url)
         if not completed:
             self.refresh_soon(ev)
+        else:   # a drop somebody is still picking for might only have one tile left now
+            job = asyncio.create_task(self.settle(ev["id"], team_id))
+            self.jobs.add(job)
+            job.add_done_callback(self.jobs.discard)
         return completed
+
+    # ---------------------------------------------------------- one drop, one tile
+    # Function: use_drop
+    # Purpose: The purpose of this function is to use a drop on one tile. If it fits more than one that's still open, it
+    #   asks the player which one they want.
+    # Inputs: ev, team, discord_id, rsn, item, tile_ids, proof_url
+    # Outputs: None
+    async def use_drop(self, ev, team, discord_id: int, rsn: str, item: str, tile_ids: list[int], proof_url=None):
+        async with self.picking:
+            left = db.open_tiles(ev["id"], team["id"], tile_ids)
+            if len(left) == 1:
+                await self.record(ev, team["id"], left[0], discord_id, rsn, item, 1, "dink", proof_url)
+            if len(left) < 2:
+                return
+            pid = db.add_pick(ev["id"], team["id"], discord_id, rsn, item, tile_ids, proof_url)
+            ch = self.drops_channel(ev, team)
+            if not ch:
+                return
+            try:
+                m = await ch.send(f"🎯 <@{discord_id}>, your **{item}** fits {len(left)} tiles. Which one do you want it on?",
+                                  view=pick_view(pid, left, len(db.tiles(ev["id"]))),
+                                  allowed_mentions=discord.AllowedMentions(users=True))
+                db.set_pick_message(pid, ch.id, m.id)
+            except discord.HTTPException as e:
+                log.warning("Couldn't ask %s which tile to use for %s: %s", rsn, item, e)
+
+    # Function: pick
+    # Purpose: The purpose of this function is to use a waiting drop on the tile that was picked.
+    # Inputs: pick_id, tile_id
+    # Outputs: What's wrong, or None if it worked
+    async def pick(self, pick_id: int, tile_id: int) -> str | None:
+        async with self.picking:
+            p, ev = db.get_pick(pick_id), db.current_event()
+            if p["status"] != "waiting":
+                return "That drop was already used."
+            if not ev or ev["id"] != p["event_id"] or ev["status"] != "active":
+                return "That bingo is over."
+            left = db.open_tiles(ev["id"], p["team_id"], json.loads(p["tile_ids"]))
+            tile = next((t for t in left if t["id"] == tile_id), None)
+            if not tile:
+                await self.pick_message(p, None, pick_view(p["id"], left, len(db.tiles(ev["id"]))) if left else None)
+                return "Your team already finished that one. Pick another." if left else "There's nothing left to use it on."
+            await self.finish_pick(ev, p, tile)
+
+    # Function: finish_pick
+    # Purpose: The purpose of this function is to close a pick and count the drop on its tile.
+    # Inputs: ev, p, tile (None if there's nothing left to use it on)
+    # Outputs: None
+    async def finish_pick(self, ev, p, tile):
+        if not db.close_pick(p["id"], "used" if tile else "nothing left"):
+            return
+        if tile:
+            await self.record(ev, p["team_id"], tile, p["discord_id"], p["rsn"], p["item"], 1, "dink", p["proof_url"])
+            text = f"✅ <@{p['discord_id']}>'s **{p['item']}** went on **{board.spot(tile['pos'], len(db.tiles(ev['id'])))}** " \
+                   f"(#{tile['pos']} {tile['name']})."
+        else:
+            text = f"<@{p['discord_id']}>'s **{p['item']}** has no tiles left to go on."
+        await self.pick_message(p, text, None)
+
+    # Function: pick_message
+    # Purpose: The purpose of this function is to update the message that asked about a pick.
+    # Inputs: p, text (None keeps what it says), view
+    # Outputs: None
+    async def pick_message(self, p, text: str | None, view):
+        ch = self.bot.get_channel(p["channel_id"]) if p["channel_id"] else None
+        if not ch:
+            return
+        try:
+            await ch.get_partial_message(p["message_id"]).edit(
+                **({"content": text} if text else {}), view=view, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as e:
+            log.warning("Couldn't update a pick message: %s", e)
+
+    # Function: settle
+    # Purpose: The purpose of this function is to finish any waiting drops that only have one tile left, or none. When the
+    #   bingo is ending, the rest go on whichever tile is worth the most.
+    # Inputs: event_id, team_id (None for every team), ending
+    # Outputs: How many were put on a tile
+    async def settle(self, event_id: int, team_id: int | None = None, ending: bool = False) -> int:
+        done = 0
+        async with self.picking:
+            for p in db.waiting_picks(event_id, team_id):
+                ev = db.get_event(event_id)
+                if ev["status"] != "active":
+                    break
+                left = db.open_tiles(event_id, p["team_id"], json.loads(p["tile_ids"]))
+                if len(left) < 2 or ending:
+                    await self.finish_pick(ev, p, max(left, key=lambda t: t["points"]) if left else None)
+                    done += bool(left)
+        return done
 
     # ---------------------------------------------------------- live board (one shared image + standings)
     # Function: team_lines
@@ -529,9 +685,11 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
     async def template(self, i: discord.Interaction):
         await i.response.send_message(
             "Fill this in (Excel or Google Sheets → save/download as **CSV**), then `/bingo loadtiles`.\n"
-            "• **type**: `drop` (auto from Dink), `kc` (boss kills, auto), `xp` (whole team, auto), `manual` (admins approve)\n"
+            "• **type**: `drop` (auto from Dink), `kc` (boss kills, auto), `xp` (whole team, auto), "
+            "`set` (one of each item, admins approve each one), `manual` (admins approve)\n"
             "• **match**: item, boss or skill names separated by `|`. `*` = wildcard (`ahrim's *`), `any pet` = any pet. "
-            "Leave blank for manual\n• **qty**: how many items / kills / XP (`5m` works) / approved submits needed · **points**: score",
+            "Leave blank for manual\n• **qty**: how many items / kills / XP (`5m` works) / approved submits needed (sets fill this in) · **points**: score\n"
+            "• **source**: for drops, the boss it has to come from, separated by `|`. Leave blank if it can be from anywhere",
             file=discord.File(TEMPLATE, filename="bingo_tiles.csv"), ephemeral=True)
 
     # Function: _team_space
@@ -790,16 +948,19 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         match="Drop: item names, comma-separated, * works (e.g. 'tanzanite fang, magic fang, serpentine visage'). "
               "KC: boss name. XP: skill. Manual: blank",
         qty="How many items / kills / XP / approved submits are needed (default 1)",
-        points="Points for completing it (default 1)")
+        points="Points for completing it (default 1)",
+        source="Drop: boss it has to come from, comma-separated (blank = anywhere)")
     @app_commands.choices(type=TYPES)
     async def addtile(self, i: discord.Interaction, name: str, type: app_commands.Choice[str], match: str = "",
-                      qty: app_commands.Range[int, 1, MOST] = 1, points: app_commands.Range[int, 0, 1000] = 1):
+                      qty: app_commands.Range[int, 1, MOST] = 1, points: app_commands.Range[int, 0, 1000] = 1,
+                      source: str = ""):
         if not await self._need_admin(i) or not (ev := await self._need_event(i, setup_only=True)):
             return
         parts = [m for m in match.split(",") if m.strip()]
         if problem := bad_tile(type.value, parts):
             return await i.response.send_message(problem, ephemeral=True)
-        pos = db.add_tile(ev["id"], name, type.value, parts, qty, points)
+        pos = db.add_tile(ev["id"], name, type.value, parts, len(parts) if type.value == "set" else qty, points,
+                          source.split(","))
         await i.response.send_message(tile_line(db.tile_by_pos(ev["id"], pos)))
 
     # Function: loadtiles
@@ -808,7 +969,7 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
     # Inputs: i, file
     # Outputs: None
     @app_commands.command(name="loadtiles", description="(Admin) Load all tiles from a CSV file (adds to the board)")
-    @app_commands.describe(file="CSV with columns: name,type,match,qty,points  (match items separated by | )")
+    @app_commands.describe(file="CSV with columns: name,type,match,qty,points,source  (split names with | )")
     async def loadtiles(self, i: discord.Interaction, file: discord.Attachment):
         if not await self._need_admin(i) or not (ev := await self._need_event(i, setup_only=True)):
             return
@@ -822,11 +983,12 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
             r = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
             t = (r.get("type") or "drop").lower()
             parts = [m for m in (r.get("match") or "").split("|") if m.strip()]
-            if not r.get("name") or t not in ("drop", "kc", "xp", "manual") or bad_tile(t, parts):
+            if not r.get("name") or t not in ("drop", "kc", "xp", "set", "manual") or bad_tile(t, parts):
                 bad.append(str(n))
                 continue
             try:
-                db.add_tile(ev["id"], r["name"], t, parts, amount(r.get("qty") or "1"), int(r.get("points") or 1))
+                db.add_tile(ev["id"], r["name"], t, parts, len(parts) if t == "set" else amount(r.get("qty") or "1"),
+                            int(r.get("points") or 1), (r.get("source") or "").split("|"))
                 added += 1
             except ValueError:
                 bad.append(str(n))
@@ -936,12 +1098,14 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         await i.response.defer(ephemeral=True)
         if ev["status"] == "active" and any(t["type"] == "xp" for t in db.tiles(ev["id"])):
             await self.bot.get_cog("Xp").check(ev)   # one last look at everybody's XP
+        placed = await self.settle(ev["id"], ending=True) if ev["status"] == "active" else 0
         db.set_event(ev["id"], status="ended", ended_at=db.now())
         tossed = db.expire_submissions(ev["id"])   # nothing waiting carries over to the next bingo
         ev = db.get_event(ev["id"])
         rows = self.team_rows(ev)
         await i.followup.send(f"🏁 **{ev['name']}** has ended." + (
-            f" {tossed} screenshot(s) nobody reviewed were thrown out." if tossed else ""), ephemeral=True)
+            f" {tossed} screenshot(s) nobody reviewed were thrown out." if tossed else "") + (
+            f" {placed} drop(s) nobody picked a tile for went on the one worth the most." if placed else ""), ephemeral=True)
         winner = f"🏆 **{rows[0]['name']}** wins **{ev['name']}**!" if rows else None
         await self.refresh(ev, repost=True, note=winner)
         if ev["category_id"]:
@@ -953,7 +1117,8 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
     # Outputs: None
     @app_commands.command(name="adjust", description="(Admin) Manually add progress to a team's tile")
     @app_commands.autocomplete(team=team_autocomplete, tile=tile_autocomplete)
-    @app_commands.describe(qty="Amount to add (use /bingo undo to take something back)")
+    @app_commands.describe(qty="Amount to add (use /bingo undo to take something back)",
+                           note="Why. For a set tile, put which item it is")
     async def adjust(self, i: discord.Interaction, team: str, tile: int, qty: app_commands.Range[int, 1, MOST] = 1,
                      note: str = "admin adjustment"):
         if not await self._need_admin(i) or not (ev := await self._need_event(i)):
@@ -961,6 +1126,12 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         t, ti = db.team_by_name(ev["id"], team), db.tile_by_pos(ev["id"], tile)
         if not t or not ti:
             return await i.response.send_message("Unknown team or tile.", ephemeral=True)
+        if ti["type"] == "set":
+            qty, left = 1, db.parts_left(ev["id"], t["id"], ti)
+            note = next((p for p in left if db.plain(p) == db.plain(note)), None)
+            if not note:
+                return await i.response.send_message(
+                    f"Put which item it is in `note`. They still need: {', '.join(left) or 'nothing'}", ephemeral=True)
         await i.response.send_message(f"✍️ Added {qty} to **{t['name']}** #{ti['pos']}.", ephemeral=True)
         await self.record(ev, t["id"], ti, i.user.id, None, note, qty, "admin")
 
@@ -1041,17 +1212,30 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         e.set_footer(text="Updates within about 20 minutes of logging out, or right away when you log in with Dink")
         await i.response.send_message(embed=e, ephemeral=True)
 
+    # Function: part_autocomplete
+    # Purpose: The purpose of this function is to suggest the items your team still needs for a set tile.
+    # Inputs: i, current
+    # Outputs: List of up to 25 choices
+    async def part_autocomplete(self, i: discord.Interaction, current: str):
+        ev, pos = db.current_event(), i.namespace.tile
+        team = db.team_for(ev["id"], i.user.id) if ev else None
+        ti = db.tile_by_pos(ev["id"], pos) if team and isinstance(pos, int) else None
+        if not ti or ti["type"] != "set":
+            return []
+        return [app_commands.Choice(name=p[:100], value=p[:100]) for p in db.parts_left(ev["id"], team["id"], ti)
+                if current.lower() in p][:25]
+
     # Function: submit
     # Purpose: The purpose of this function is to run /bingo submit, which sends a screenshot to the admins for
     #   review.
-    # Inputs: i, tile, proof, qty, note
+    # Inputs: i, tile, proof, qty, note, part
     # Outputs: None
     @app_commands.command(name="submit", description="Submit something Dink can't see (mobile drop, dry streak…)")
-    @app_commands.autocomplete(tile=tile_autocomplete)
+    @app_commands.autocomplete(tile=tile_autocomplete, part=part_autocomplete)
     @app_commands.describe(tile="Which tile", proof="Screenshot", qty="How much it counts for (default 1)",
-                           note="Anything admins should know")
+                           note="Anything admins should know", part="For set tiles: which item this is")
     async def submit(self, i: discord.Interaction, tile: int, proof: discord.Attachment,
-                     qty: app_commands.Range[int, 1, MOST] = 1, note: str = ""):
+                     qty: app_commands.Range[int, 1, MOST] = 1, note: str = "", part: str = ""):
         ev = db.current_event()
         if not ev or ev["status"] != "active":
             return await i.response.send_message("No bingo is running right now.", ephemeral=True)
@@ -1059,6 +1243,15 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         ti = db.tile_by_pos(ev["id"], tile)
         if not team or not ti:
             return await i.response.send_message("You're not on a team, or that tile doesn't exist.", ephemeral=True)
+        if ti["type"] == "set":
+            qty, left = 1, db.parts_left(ev["id"], team["id"], ti)
+            part = next((p for p in left if db.plain(p) == db.plain(part)), None)
+            if not part:
+                return await i.response.send_message(
+                    f"This tile needs one of each, so put which item it is in `part`. Your team still needs: "
+                    f"{', '.join(left) or 'nothing'}", ephemeral=True)
+        else:
+            part = None
         ch = self.drops_channel(ev, team)
         if not ch:
             return await i.response.send_message("Bingo channel not found.", ephemeral=True)
@@ -1068,13 +1261,14 @@ class Bingo(commands.GroupCog, group_name="bingo", group_description="Clan bingo
         if db.same_picture(ev["id"], digest):
             return await i.followup.send("That exact screenshot was already submitted.", ephemeral=True)
         f = discord.File(io.BytesIO(data), filename=proof.filename)
-        already = db.recent_drop(ev["id"], ti["id"], i.user.id)
-        sid = db.add_submission(ev["id"], team["id"], ti["id"], i.user.id, qty, note, None, digest)
+        already = db.recent_drop(ev["id"], ti, i.user.id)
+        sid = db.add_submission(ev["id"], team["id"], ti["id"], i.user.id, qty, note, None, digest, part)
         e = discord.Embed(title=f"📝 Submission: #{ti['pos']} {ti['name']}"[:256], color=BLUE,
-                          description=f"{i.user.mention} for **{team['name']}** · counts ×{qty}" + (f"\n> {note}" if note else ""))
+                          description=f"{i.user.mention} for **{team['name']}** · "
+                          + (f"**{part}**" if part else f"counts ×{qty}") + (f"\n> {note}" if note else ""))
         if already:
-            e.add_field(name="⚠️ Might be a repeat", value=f"Dink already counted **{already['item']}** for them on this "
-                        f"tile <t:{db.unix(already['at'])}:R>.", inline=False)
+            e.add_field(name="⚠️ Might be a repeat", value=f"Dink already counted **{already['item']}** for them on "
+                        f"#{db.tile_by_id(already['tile_id'])['pos']} <t:{db.unix(already['at'])}:R>.", inline=False)
         if ev["password"]:
             e.add_field(name="🔑 Password to look for", value=ev["password"], inline=False)
         e.set_image(url=f"attachment://{f.filename}")
@@ -1168,6 +1362,6 @@ class RSN(commands.GroupCog, group_name="rsn", group_description="Link your Rune
 # Outputs: None
 async def setup(bot: commands.Bot):
     db.init()
-    bot.add_dynamic_items(ReviewButton)
+    bot.add_dynamic_items(ReviewButton, PickButton)
     await bot.add_cog(Bingo(bot))
     await bot.add_cog(RSN(bot))

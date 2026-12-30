@@ -1,6 +1,6 @@
 # Bingo Board Images
 # Josh White
-# Last Edited: 12/27/2026
+# Last Edited: 12/30/2026
 # Purpose: Draws the bingo board images that get posted in Discord.
 # Notes: Put board_bg.png and logo.png in assets/ to change the look. .jpg works too, and without them it's a
 #   plain dark board.
@@ -76,6 +76,15 @@ def _ink(c):   # black or white text, whichever reads better on c
 def _grid(n):
     cols = max(1, math.ceil(math.sqrt(n)))
     return cols, max(1, math.ceil(n / cols))
+
+
+# Function: spot
+# Purpose: The purpose of this function is to turn a tile number into its spot on the board, like 48 to H3.
+# Inputs: pos, n (how many tiles are on the board)
+# Outputs: The spot
+def spot(pos: int, n: int) -> str:
+    row, col = divmod(pos - 1, _grid(n)[0])
+    return ("" if col < 26 else chr(64 + col // 26)) + chr(65 + col % 26) + str(row + 1)
 
 
 # Function: full_lines

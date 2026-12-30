@@ -74,16 +74,23 @@ After it's over:
 /bingo teardown     Deletes the channels and roles for good. You have to type DELETE so
                     nobody does it by accident
 
-There are 4 kinds of tiles:
+There are 5 kinds of tiles:
 
 drop     An item or a pet. Dink picks it up by itself. You can use * for a wildcard, so
          "ahrim's *" counts any Ahrim's piece, and "any pet" counts any pet
 kc       Boss kills. Dink picks these up too
 xp       XP the whole team gains together, like 5m Fishing. Put the skill name for what it
          matches, or "overall" for every skill. It counts XP from mobile too
+set      One of each item, like all 5 Pyromancer pieces. People send each one in with /bingo submit,
+         pick which item it is, and an admin approves it. The tile is done when they have them all
 manual   Anything else. People use /bingo submit and an admin approves it
 
-In the spreadsheet, put a | between items if more than one thing counts for a tile.
+In the spreadsheet, put a | between items if more than one thing counts for a tile. If a drop has
+to come from a certain boss, put the boss under source. Leave it blank if it can be from anywhere.
+
+A drop only counts for one tile, and a stack counts as one drop. If it fits more than one tile your
+team still needs, the bot asks you which one you want. If there's only one left, it goes there by
+itself. Anything nobody picked goes on the tile worth the most when the bingo ends.
 
 For XP tiles, have everybody log out and back in right before you start, and log out before
 you end it. The hiscores only change when you log out, and that's where the bot gets the XP.

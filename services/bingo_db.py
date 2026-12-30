@@ -1,11 +1,12 @@
 # Bingo Database
 # Josh White
-# Last Edited: 12/27/2026
+# Last Edited: 12/30/2026
 # Purpose: Stores and reads everything for bingo in SQLite: events, teams, tiles, progress, submissions and
 #   linked names.
-# Notes: Tile types are drop (items and pets), kc (boss kills), xp (XP the whole team gains) and manual (approved
-#   submissions). qty is how many a team needs, points is what the tile is worth. The current event is the newest
-#   one that hasn't ended.
+# Notes: Tile types are drop (items and pets), kc (boss kills), xp (XP the whole team gains), set (one of each item,
+#   approved one at a time) and manual (approved submissions). qty is how many a team needs, points is what the tile is
+#   worth, source is which bosses a drop has to come from (empty means any). The current event is the newest one that
+#   hasn't ended.
 
 import fnmatch
 import json
@@ -41,6 +42,10 @@ CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, team_id INTEGER NOT NULL, tile_id INTEGER NOT NULL,
     discord_id INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, note TEXT, proof_url TEXT,
     status TEXT NOT NULL DEFAULT 'pending', reviewed_by INTEGER, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS picks (
+    id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, team_id INTEGER NOT NULL, discord_id INTEGER NOT NULL,
+    rsn TEXT, item TEXT NOT NULL, tile_ids TEXT NOT NULL, proof_url TEXT, channel_id INTEGER, message_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'waiting', at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS dink_links (
     discord_id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, used INTEGER NOT NULL DEFAULT 0);
@@ -83,6 +88,8 @@ MIGRATIONS = [   # columns added after the first version; ALTER fails harmlessly
     "ALTER TABLE events ADD COLUMN password TEXT",
     "ALTER TABLE submissions ADD COLUMN picture TEXT",
     "ALTER TABLE events ADD COLUMN line_points INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tiles ADD COLUMN source TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE submissions ADD COLUMN part TEXT",
 ]
 
 
@@ -356,14 +363,15 @@ def tiles(event_id: int) -> list[sqlite3.Row]:
 
 # Function: add_tile
 # Purpose: The purpose of this function is to add a tile to the end of the board.
-# Inputs: event_id, name, type_, match, qty, points
+# Inputs: event_id, name, type_, match, qty, points, source (bosses a drop has to come from, empty for any)
 # Outputs: The new tile's position
-def add_tile(event_id: int, name: str, type_: str, match: list[str], qty: int, points: int) -> int:
+def add_tile(event_id: int, name: str, type_: str, match: list[str], qty: int, points: int,
+             source: list[str] | None = None) -> int:
     with conn() as c:
         pos = (c.execute("SELECT COALESCE(MAX(pos),0) FROM tiles WHERE event_id=?", (event_id,)).fetchone()[0]) + 1
-        c.execute("INSERT INTO tiles(event_id,pos,name,type,match,qty,points) VALUES (?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO tiles(event_id,pos,name,type,match,qty,points,source) VALUES (?,?,?,?,?,?,?,?)",
                   (event_id, pos, name.strip(), type_, json.dumps([m.strip().lower() for m in match if m.strip()]),
-                   max(1, qty), points))
+                   max(1, qty), points, json.dumps([s.strip().lower() for s in source or [] if s.strip()])))
         return pos
 
 
@@ -405,13 +413,38 @@ def patterns(tile) -> list[str]:
     return json.loads(tile["match"] or "[]")
 
 
+# Function: sources
+# Purpose: The purpose of this function is to get the bosses a tile's drop has to come from.
+# Inputs: tile
+# Outputs: List of names, empty if it can come from anywhere
+def sources(tile) -> list[str]:
+    return json.loads(tile["source"] or "[]")
+
+
+# Function: plain
+# Purpose: The purpose of this function is to clean up a name so small differences still match, like curly apostrophes
+#   or "The" in front.
+# Inputs: name
+# Outputs: The cleaned up name
+def plain(name: str) -> str:
+    return name.strip().lower().replace("\u2019", "'").removeprefix("the ")
+
+
 # Function: matches
 # Purpose: The purpose of this function is to check if an item or boss name counts for a tile.
 # Inputs: tile, name
 # Outputs: True or False
 def matches(tile, name: str) -> bool:
-    n = name.strip().lower()
-    return any(fnmatch.fnmatchcase(n, p) for p in patterns(tile))
+    return any(fnmatch.fnmatchcase(plain(name), plain(p)) for p in patterns(tile))
+
+
+# Function: from_source
+# Purpose: The purpose of this function is to check if a drop came from the right boss for a tile.
+# Inputs: tile, source
+# Outputs: True or False
+def from_source(tile, source: str) -> bool:
+    wanted = sources(tile)
+    return not wanted or any(fnmatch.fnmatchcase(plain(source), plain(s)) for s in wanted)
 
 
 # ---------------------------------------------------------------- progress
@@ -480,6 +513,29 @@ def first_finishers(event_id: int) -> dict[int, int]:
     return first
 
 
+# Function: open_tiles
+# Purpose: The purpose of this function is to narrow a list of tiles down to the ones a team can still use a drop on.
+# Inputs: event_id, team_id, tile_ids
+# Outputs: List of tiles, in board order
+def open_tiles(event_id: int, team_id: int, tile_ids: list[int]) -> list[sqlite3.Row]:
+    counts, ev = team_counts(event_id, team_id), get_event(event_id)
+    taken = first_finishers(event_id) if ev and ev["lockout"] else {}
+    return [t for t in tiles(event_id) if t["id"] in tile_ids and counts.get(t["id"], 0) < t["qty"]
+            and taken.get(t["id"], team_id) == team_id]
+
+
+# Function: parts_left
+# Purpose: The purpose of this function is to get the items a team still needs for a set tile.
+# Inputs: event_id, team_id, tile
+# Outputs: List of names
+def parts_left(event_id: int, team_id: int, tile) -> list[str]:
+    with conn() as c:
+        have = {plain(r["item"] or "") for r in c.execute(
+            "SELECT item FROM progress WHERE event_id=? AND team_id=? AND tile_id=? AND undone=0",
+            (event_id, team_id, tile["id"]))}
+    return [p for p in patterns(tile) if plain(p) not in have]
+
+
 # Function: completions
 # Purpose: The purpose of this function is to list every tile finish in the order it happened.
 # Inputs: event_id
@@ -533,13 +589,13 @@ def contributions(event_id: int, team_id: int) -> dict[int, float]:
 # ---------------------------------------------------------------- manual submissions
 # Function: add_submission
 # Purpose: The purpose of this function is to save a submission for the admins to review.
-# Inputs: event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture
+# Inputs: event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture, part (which item, for set tiles)
 # Outputs: The submission ID
-def add_submission(event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture=None) -> int:
+def add_submission(event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture=None, part=None) -> int:
     with conn() as c:
-        return c.execute("""INSERT INTO submissions(event_id,team_id,tile_id,discord_id,qty,note,proof_url,picture,at)
-                            VALUES (?,?,?,?,?,?,?,?,?)""",
-                         (event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture, now())).lastrowid
+        return c.execute("""INSERT INTO submissions(event_id,team_id,tile_id,discord_id,qty,note,proof_url,picture,
+                            part,at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                         (event_id, team_id, tile_id, discord_id, qty, note, proof_url, picture, part, now())).lastrowid
 
 
 # Function: get_submission
@@ -581,6 +637,55 @@ def same_picture(event_id: int, picture: str) -> bool:
                          (event_id, picture)).fetchone() is not None
 
 
+# ---------------------------------------------------------------- picks (one drop that fits more than one tile)
+# Function: add_pick
+# Purpose: The purpose of this function is to save a drop that's waiting for the player to choose a tile.
+# Inputs: event_id, team_id, discord_id, rsn, item, tile_ids, proof_url
+# Outputs: The pick ID
+def add_pick(event_id, team_id, discord_id, rsn, item, tile_ids, proof_url=None) -> int:
+    with conn() as c:
+        return c.execute("""INSERT INTO picks(event_id,team_id,discord_id,rsn,item,tile_ids,proof_url,at)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                         (event_id, team_id, discord_id, rsn, item, json.dumps(tile_ids), proof_url, now())).lastrowid
+
+
+# Function: get_pick
+# Purpose: The purpose of this function is to get a pick by its ID.
+# Inputs: pick_id
+# Outputs: The pick, or None
+def get_pick(pick_id: int) -> sqlite3.Row | None:
+    with conn() as c:
+        return c.execute("SELECT * FROM picks WHERE id=?", (pick_id,)).fetchone()
+
+
+# Function: set_pick_message
+# Purpose: The purpose of this function is to remember which message is asking about a pick.
+# Inputs: pick_id, channel_id, message_id
+# Outputs: None
+def set_pick_message(pick_id: int, channel_id: int, message_id: int):
+    with conn() as c:
+        c.execute("UPDATE picks SET channel_id=?, message_id=? WHERE id=?", (channel_id, message_id, pick_id))
+
+
+# Function: close_pick
+# Purpose: The purpose of this function is to finish a pick so the same drop can't be used twice.
+# Inputs: pick_id, status
+# Outputs: True if it worked, False if it was already used
+def close_pick(pick_id: int, status: str) -> bool:
+    with conn() as c:
+        return c.execute("UPDATE picks SET status=? WHERE id=? AND status='waiting'", (status, pick_id)).rowcount > 0
+
+
+# Function: waiting_picks
+# Purpose: The purpose of this function is to get the drops still waiting for a tile, oldest first.
+# Inputs: event_id, team_id (None for every team)
+# Outputs: List of picks
+def waiting_picks(event_id: int, team_id: int | None = None) -> list[sqlite3.Row]:
+    with conn() as c:
+        return [r for r in c.execute("SELECT * FROM picks WHERE event_id=? AND status='waiting' ORDER BY id", (event_id,))
+                if team_id in (None, r["team_id"])]
+
+
 # ---------------------------------------------------------------- repeats
 # Function: first_time
 # Purpose: The purpose of this function is to check if something from Dink is new, and remember it if it is.
@@ -595,15 +700,17 @@ def first_time(key: str, seconds: int) -> bool:
 
 
 # Function: recent_drop
-# Purpose: The purpose of this function is to find a drop Dink counted for someone on a tile in the last 2 hours.
-# Inputs: event_id, tile_id, discord_id
+# Purpose: The purpose of this function is to find a drop Dink counted for someone in the last 2 hours, on a tile or
+#   on another tile that wants the same item.
+# Inputs: event_id, tile, discord_id
 # Outputs: The progress entry, or None
-def recent_drop(event_id: int, tile_id: int, discord_id: int) -> sqlite3.Row | None:
+def recent_drop(event_id: int, tile, discord_id: int) -> sqlite3.Row | None:
     since = datetime.fromtimestamp(time.time() - 7200, timezone.utc).isoformat(timespec="seconds")
     with conn() as c:
-        return c.execute("""SELECT * FROM progress WHERE event_id=? AND tile_id=? AND discord_id=? AND via='dink'
-                            AND undone=0 AND at>=? ORDER BY id DESC LIMIT 1""",
-                         (event_id, tile_id, discord_id, since)).fetchone()
+        rows = c.execute("""SELECT * FROM progress WHERE event_id=? AND discord_id=? AND via='dink' AND undone=0
+                            AND at>=? ORDER BY id DESC""", (event_id, discord_id, since)).fetchall()
+    return next((r for r in rows if r["tile_id"] == tile["id"]
+                 or (tile["type"] in ("drop", "set") and matches(tile, r["item"] or ""))), None)
 
 
 # Function: unix
